@@ -19,6 +19,9 @@ func run(paths []string, out io.Writer) error {
 	if len(paths) == 0 {
 		return errors.New("usage: go run . session.json [another-session.json ...]")
 	}
+	if paths[0] == "--demo-workers" {
+		return runWorkerDemo(paths[1:], out)
+	}
 	store := NewTaskStore()
 	pool, err := NewWorkerPool(store, DefaultWorkerCount, DefaultQueueCapacity)
 	if err != nil {
@@ -27,17 +30,9 @@ func run(paths []string, out io.Writer) error {
 	defer pool.Stop()
 	var tasks []Task
 	for _, path := range paths {
-		file, err := os.Open(path)
+		matches, err := readSessionFile(path)
 		if err != nil {
 			return fmt.Errorf("%s: %v", path, err)
-		}
-		matches, err := DecodeSession(file)
-		closeErr := file.Close()
-		if err != nil {
-			return fmt.Errorf("%s: %v", path, err)
-		}
-		if closeErr != nil {
-			return fmt.Errorf("%s: %v", path, closeErr)
 		}
 
 		task, err := store.Create(matches)
@@ -70,6 +65,19 @@ func run(paths []string, out io.Writer) error {
 		}
 	}
 	return nil
+}
+
+func readSessionFile(path string) ([]Match, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	matches, err := DecodeSession(file)
+	closeErr := file.Close()
+	if err != nil {
+		return nil, err
+	}
+	return matches, closeErr
 }
 
 func writeReport(w io.Writer, task Task) error {
