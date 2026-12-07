@@ -167,3 +167,34 @@ func TestRunStopsBeforeOutput(t *testing.T) {
 		t.Error("partial results printed before all inputs succeeded")
 	}
 }
+
+func TestRunWorkerDemoUsesEditedJSON(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.json")
+	args := []string{"--demo-workers"}
+	for i := 0; i < DefaultWorkerCount+DefaultQueueCapacity+1; i++ {
+		args = append(args, path)
+	}
+	for _, input := range []struct {
+		json string
+		want string
+	}{
+		{`[{"result":"win","kills":15,"deaths":12,"assists":4}]`, "Total kills: 15"},
+		{`[{"result":"win","kills":25,"deaths":12,"assists":4}]`, "Total kills: 25"},
+	} {
+		if err := os.WriteFile(path, []byte(input.json), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		if err := run(args, &out); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"ErrQueueFull", "ErrPoolStopped", input.want} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("вывод не содержит %q:\n%s", want, out.String())
+			}
+		}
+		if count := strings.Count(out.String(), "Status: completed"); count != len(args)-1 {
+			t.Errorf("получено %d завершённых задач, ожидалось %d", count, len(args)-1)
+		}
+	}
+}

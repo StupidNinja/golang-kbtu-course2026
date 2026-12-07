@@ -373,11 +373,16 @@ func TestWorkerPoolRunsTwoTasksAtOnce(t *testing.T) {
 	pool.Stop()
 }
 
-func TestWorkerPoolRejectsFullQueueAndKeepsTaskPending(t *testing.T) {
+func TestWorkerPoolDemo(t *testing.T) {
+	const workerCount = 2
+	const queueCapacity = 3
+	const taskCount = workerCount + queueCapacity + 1
+
 	store := NewTaskStore()
-	started := make(chan struct{}, 2)
+	started := make(chan struct{}, taskCount)
 	release := make(chan struct{})
-	pool, err := newWorkerPool(store, 2, 1, func(matches []Match) (Report, error) {
+	releaseAll := sync.OnceFunc(func() { close(release) })
+	pool, err := newWorkerPool(store, workerCount, queueCapacity, func(matches []Match) (Report, error) {
 		started <- struct{}{}
 		<-release
 		return AnalyzeMatches(matches)
@@ -385,46 +390,103 @@ func TestWorkerPoolRejectsFullQueueAndKeepsTaskPending(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ids := make([]int, 4)
+	defer pool.Stop()
+	defer releaseAll()
+
+	waitForStart := func() {
+		t.Helper()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("воркер не начал обработку")
+		}
+	}
+	submit := func(id int) {
+		t.Helper()
+		if err := pool.Submit(id); err != nil {
+			t.Fatalf("Submit(%d): %v", id, err)
+		}
+	}
+	checkStatus := func(id int, want string) Task {
+		t.Helper()
+		task, err := store.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if task.Status != want {
+			t.Fatalf("Task %d: статус %s, ожидался %s", id, task.Status, want)
+		}
+		return task
+	}
+
+	ids := make([]int, taskCount)
 	for i := range ids {
-		task, e := store.Create(sampleMatches())
-		if e != nil {
-			t.Fatal(e)
+		task, err := store.Create([]Match{{Result: ResultWin, Kills: (i + 1) * 10}})
+		if err != nil {
+			t.Fatal(err)
 		}
 		ids[i] = task.ID
 	}
-	if err := pool.Submit(ids[0]); err != nil {
-		t.Fatal(err)
+
+	// Оба воркера остаются заняты, пока демо не пошлёт сигнал в release.
+	for _, id := range ids[:workerCount] {
+		submit(id)
+		waitForStart()
+		checkStatus(id, StatusProcessing)
 	}
-	if err := pool.Submit(ids[1]); err != nil {
-		t.Fatal(err)
+	t.Logf("Два воркера заняты: задачи %v в processing", ids[:workerCount])
+	if err := pool.Submit(ids[0]); err == nil {
+		t.Fatal("повторная отправка задачи в processing прошла")
 	}
-	for i := 0; i < 2; i++ {
-		select {
-		case <-started:
-		case <-time.After(time.Second):
-			close(release)
-			pool.Stop()
-			t.Fatal("workers did not pick tasks")
+	t.Logf("Повторная отправка задачи %d отклонена", ids[0])
+
+	waiting := ids[workerCount : taskCount-1]
+	for _, id := range waiting {
+		submit(id)
+		checkStatus(id, StatusQueued)
+	}
+	t.Logf("Очередь заполнена: задачи %v в queued", waiting)
+
+	last := ids[taskCount-1]
+	if err := pool.Submit(last); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("Submit(%d): получено %v, ожидался ErrQueueFull", last, err)
+	}
+	checkStatus(last, StatusPending)
+	t.Logf("Задача %d отклонена с ErrQueueFull и осталась в pending", last)
+
+	// Даём одному воркеру закончить задачу и забрать следующую из очереди.
+	select {
+	case release <- struct{}{}:
+	case <-time.After(2 * time.Second):
+		t.Fatal("воркер не дождался разрешения на обработку")
+	}
+	waitForStart()
+	checkStatus(waiting[0], StatusProcessing)
+	submit(last)
+	checkStatus(last, StatusQueued)
+	t.Logf("Воркер забрал задачу %d. Задача %d принята при повторной отправке", waiting[0], last)
+
+	t.Log("Освобождаем воркеров и вызываем Stop")
+	releaseAll()
+	pool.Stop()
+	for i, id := range ids {
+		task := checkStatus(id, StatusCompleted)
+		wantKills := (i + 1) * 10
+		if task.Result.MatchCount != 1 || task.Result.Wins != 1 || task.Result.TotalKills != wantKills {
+			t.Fatalf("Task %d: неверный отчёт %+v", id, task.Result)
 		}
+		t.Logf("Task %d: %s, убийства: %d", id, task.Status, task.Result.TotalKills)
 	}
-	if err := pool.Submit(ids[2]); err != nil {
-		t.Fatal(err)
-	}
-	if err := pool.Submit(ids[3]); !errors.Is(err, ErrQueueFull) {
-		close(release)
-		pool.Stop()
-		t.Fatalf("got %v, want queue full", err)
-	}
-	pending, err := store.Get(ids[3])
+
+	extra, err := store.Create([]Match{{Result: ResultDraw}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pending.Status != StatusPending {
-		t.Fatalf("rejected task status = %s", pending.Status)
+	if err := pool.Submit(extra.ID); !errors.Is(err, ErrPoolStopped) {
+		t.Fatalf("Submit(%d): получено %v, ожидался ErrPoolStopped", extra.ID, err)
 	}
-	close(release)
-	pool.Stop()
+	checkStatus(extra.ID, StatusPending)
+	t.Logf("Пул остановлен, новая задача %d отклонена с ErrPoolStopped", extra.ID)
 }
 
 func TestWorkerPoolRejectsDuplicateAndPostStopSubmissions(t *testing.T) {
